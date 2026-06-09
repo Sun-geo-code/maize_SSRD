@@ -1,0 +1,215 @@
+import numpy as np
+import xarray as xr
+import pandas as pd
+import lightgbm as lgb
+import optuna
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_error
+import joblib
+import warnings
+import matplotlib.pyplot as plt
+from matplotlib.font_manager import FontProperties
+import time
+
+# Load data
+input_path1 = 'path'
+main_maize_SIF = xr.open_dataset(input_path1)
+# Load climate data
+input_path2 = 'path'
+rain_fre_data = 'rain_fre_data'
+swdo_data = 'swdo_data'
+temp_data = 'temp_data'
+sm_data ='sm_dataa'
+wind_data = 'wind_data'
+vpd_data = 'vpd_data'
+# Load soil data
+soil_sand = xr.open_dataset(input_path2)['T_SAND']
+soil_clay = xr.open_dataset(input_path2 )['T_CLAY']
+
+years = 'time'
+time_data = np.zeros((main_maize_SIF.shape[0],main_maize_SIF.shape[1], main_maize_SIF.shape[2]))
+for i in range(main_maize_SIF.shape[0]):
+    time_data[i, :, :] = years[i]
+
+
+def preprocess_maize_data():
+
+    valid_mask = ~np.isnan(np.nanmean(main_maize_SIF, axis=0))
+    dynamic_features = np.stack([rain_fre_data, swdo_data, temp_data,  sm_data, wind_data, vpd_data,  time_data,], axis=-1)
+    static_features = np.stack([soil_sand, soil_clay], axis=-1)
+    print(f"Dynamic features shape: {dynamic_features.shape}")
+    print(f"Static features shape: {static_features.shape}")
+    print(f"SIF shape: {main_maize_SIF.shape}")
+    print(f"Valid mask shape: {valid_mask.shape}")
+    sif_valid = (main_maize_SIF >= 0.01) & (main_maize_SIF <= 2) 
+    combined_valid_mask = valid_mask & \
+                          sif_valid.all(axis=0) & \
+                          ~np.isnan(main_maize_SIF).any(axis=0) & \
+                          ~np.isnan(dynamic_features).any(axis=(0, -1)) & \
+                          ~np.isnan(static_features).any(axis=-1)
+
+    print(f"Valid points count: {np.sum(combined_valid_mask)}")
+    valid_points = np.where(combined_valid_mask)
+    X_dynamic = dynamic_features[:, valid_points[0], valid_points[1], :]
+    X_static = static_features[valid_points[0], valid_points[1], :]
+    y = main_maize_SIF[:, valid_points[0], valid_points[1]]
+    print(f"Final X_dynamic shape: {X_dynamic.shape}")
+    print(f"Final X_static shape: {X_static.shape}")
+    print(f"Final y shape: {y.shape}")
+    return X_dynamic, X_static, y
+
+
+def objective(trial, X_train, y_train, X_val, y_val):
+    lgbm_params = {
+        'objective': 'regression',
+        'metric': 'rmse',
+        'n_estimators': trial.suggest_int('n_estimators', 100, 1000),
+        'learning_rate': trial.suggest_float('learning_rate', 0.01, 0.3),
+        'num_leaves': trial.suggest_int('num_leaves', 20, 150),
+        'max_depth': trial.suggest_int('max_depth', 3, 15),
+        'min_child_samples': trial.suggest_int('min_child_samples', 20, 100),
+        'subsample': trial.suggest_float('subsample', 0.7, 1.0),
+        'colsample_bytree': trial.suggest_float('colsample_bytree', 0.6, 1.0),
+        'reg_alpha': trial.suggest_float('reg_alpha', 0.0, 1.0),
+        'reg_lambda': trial.suggest_float('reg_lambda', 0.0, 1.0),
+        'verbose': -1,
+        'random_state': 42
+    }
+    model = lgb.LGBMRegressor(**lgbm_params)
+    model.fit(X_train, y_train,
+              eval_set=[(X_val, y_val)],
+              callbacks=[lgb.early_stopping(50), lgb.log_evaluation(0)])
+
+    preds = model.predict(X_val)
+    rmse = np.sqrt(mean_squared_error(y_val, preds))
+    return rmse
+
+def create_maize_sif_model(X_dynamic, X_static, y, n_trials=100):
+    time_steps = X_dynamic.shape[0]
+    n_points = X_dynamic.shape[1]
+    n_dynamic_features = X_dynamic.shape[2]
+    n_static_features = X_static.shape[1]
+    X_dynamic_reshaped = X_dynamic.reshape(-1, n_dynamic_features)
+    X_static_tiled = np.tile(X_static, (time_steps, 1))
+    y_reshaped = y.reshape(-1)
+    X = np.concatenate([X_dynamic_reshaped, X_static_tiled], axis=1)
+
+    dynamic_feature_names = ['rain_frequency', 'radiation', 'temperature', 'soil_moisture',
+                             'wind_speed', 'vpd', 'time']
+    static_feature_names = ['soil_sand', 'soil_clay']
+    feature_names = dynamic_feature_names + static_feature_names
+
+    X_train_full, X_test, y_train_full, y_test = train_test_split(
+        X, y_reshaped, test_size=0.2, random_state=42)
+    X_train, X_val, y_train, y_val = train_test_split(
+        X_train_full, y_train_full, test_size=0.25, random_state=42)
+
+    study = optuna.create_study(direction='minimize')
+    study.optimize(lambda trial: objective(trial, X_train, y_train, X_val, y_val),
+                   n_trials=n_trials)
+
+    print("\nBest parameters:")
+    print(f"Best RMSE: {study.best_value:.4f}")
+    for key, value in study.best_params.items():
+        print(f"  {key}: {value}")
+
+    best_params = study.best_params.copy()
+    best_params.update({
+        'objective': 'regression',
+        'metric': 'rmse',
+        'verbose': -1,
+        'random_state': 42
+    })
+
+    final_model = lgb.LGBMRegressor(**best_params)
+    final_model.fit(X_train_full, y_train_full)
+
+    model_filename = 'save_path'
+    joblib.dump(final_model, model_filename)
+    print(f"\nModel saved to: {model_filename}")
+
+    y_pred_train = final_model.predict(X_train_full)
+    y_pred_val = final_model.predict(X_val)
+    y_pred_test = final_model.predict(X_test)
+    
+    result_dir = 'save_path'
+    pd.DataFrame({'true': y_train_full,
+        'pred': y_pred_train,
+        'set_type': 'train'
+    }).to_csv(result_dir + 'train_predictions_Main.csv', index=False)
+
+    pd.DataFrame({
+        'true': y_val,
+        'pred': y_pred_val,
+        'set_type': 'val'
+    }).to_csv(result_dir + 'val_predictions_Main.csv', index=False)
+
+    pd.DataFrame({
+        'true': y_test,
+        'pred': y_pred_test,
+        'set_type': 'test'
+    }).to_csv(result_dir + 'test_predictions_Main.csv', index=False)
+
+    print("Prediction results saved as CSV files.")
+
+    feature_importance = final_model.feature_importances_
+    importance_df = pd.DataFrame({
+        'feature': feature_names,
+        'importance': feature_importance
+    }).sort_values('importance', ascending=False)
+
+    return X_test, y_test, y_pred_test, final_model, importance_df
+
+
+def plot_results(y_test, y_pred, importance_df):
+
+    r2 = r2_score(y_test, y_pred)
+    mse = mean_squared_error(y_test, y_pred)
+    mae = mean_absolute_error(y_test, y_pred)
+    rmse = np.sqrt(mse)
+    fig, axes = plt.subplots(1, 2, figsize=(15, 6))
+
+    # 散点图
+    axes[0].scatter(y_test, y_pred, alpha=0.5, s=20, c='blue')
+    axes[0].plot([y_test.min(), y_test.max()], [y_test.min(), y_test.max()],
+                 'r--', lw=2, label='1:1 line')
+    axes[0].set_xlabel('Observed SIF')
+    axes[0].set_ylabel('Predicted SIF')
+    axes[0].set_title('Maize SIF Prediction Results')
+    axes[0].legend()
+    textstr = f'R² = {r2:.4f}\nRMSE = {rmse:.4f}\nMAE = {mae:.4f}'
+    axes[0].text(0.05, 0.95, textstr, transform=axes[0].transAxes,
+                 fontsize=12, verticalalignment='top',
+                 bbox=dict(boxstyle='round', facecolor='white', alpha=0.8))
+
+    top_features = importance_df.head(10)
+    axes[1].barh(range(len(top_features)), top_features['importance'])
+    axes[1].set_yticks(range(len(top_features)))
+    axes[1].set_yticklabels(top_features['feature'])
+    axes[1].set_xlabel('Feature Importance')
+    axes[1].set_title('Top 10 Important Features')
+    axes[1].invert_yaxis()
+    plt.tight_layout()
+    plt.show()
+    return r2, rmse, mae
+
+
+if __name__ == '__main__':
+    start_time = time.time()
+    print("Starting data preprocessing...")
+    X_dynamic, X_static, y = preprocess_maize_data()
+
+    print("\nStarting model training...")
+    X_test, y_test, y_pred, model, importance_df = create_maize_sif_model(
+        X_dynamic, X_static, y, n_trials=1000)
+
+    print("\nStarting result visualization...")
+    r2, rmse, mae = plot_results(y_test, y_pred, importance_df)
+
+    print(f"\n=== Final Model Performance ===")
+    print(f"R² Score: {r2:.4f}")
+    print(f"RMSE: {rmse:.4f}")
+    print(f"MAE: {mae:.4f}")
+
+    total_time = time.time() - start_time
+    print(f"\nTotal runtime: {total_time:.2f} seconds ({total_time / 60:.2f} minutes)")
